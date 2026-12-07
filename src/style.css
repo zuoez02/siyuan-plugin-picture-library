@@ -570,17 +570,17 @@ div[custom-plugin-id="siyuan-plugin-picture-library"] > .protyle-icons {
 }
 
 .waterfall-wall {
-    column-gap: 8px;
+    position: relative;
+    width: 100%;
 }
 
-.sppl-waterfall-item {
-    display: block !important;
-    width: 100% !important;
-    height: auto !important;
-    margin: 0 0 8px;
-    break-inside: avoid;
-    -webkit-column-break-inside: avoid;
-    page-break-inside: avoid;
+/* 位置由 JS 计算（最短列优先 = 从左到右的阅读顺序），这里只管绝对定位。
+   注意：Element Plus 的 .el-image{position:relative} 在打包顺序上排在后面，
+   同权重会盖掉这里的 absolute，所以选择器必须加上 .waterfall-wall 前缀提权 */
+.waterfall-wall .sppl-waterfall-item {
+    position: absolute;
+    box-sizing: border-box;
+    margin: 0;
     border-radius: 4px;
     overflow: hidden;
     cursor: pointer;
@@ -590,35 +590,34 @@ div[custom-plugin-id="siyuan-plugin-picture-library"] > .protyle-icons {
 .sppl-waterfall-item .el-image__inner {
     display: block;
     width: 100% !important;
-    height: auto !important;
-    object-fit: contain !important;
+    height: 100% !important;
+    object-fit: cover !important;
     vertical-align: top;
 }
 
-.waterfall-video {
-    position: relative;
-    break-inside: avoid;
-    -webkit-column-break-inside: avoid;
-    margin: 0 0 8px;
+.waterfall-wall .waterfall-video {
+    position: absolute;
+    box-sizing: border-box;
+    margin: 0;
     border-radius: 4px;
     overflow: hidden;
     background: #000;
-    aspect-ratio: 16 / 9;
-    cursor: pointer;
 }
 
-.waterfall-video video {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
+.sppl-mobile-viewer__spinner {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 30px;
+    height: 30px;
+    margin: -15px 0 0 -15px;
+    border: 2px solid rgba(255, 255, 255, .22);
+    border-top-color: rgba(255, 255, 255, .92);
+    border-radius: 50%;
+    animation: sppl-spin .8s linear infinite;
+    pointer-events: none;
 }
 
-.sppl-mobile-overlay .waterfall-wall {
-    column-gap: 6px;
-}
-
-.sppl-mobile-overlay .sppl-waterfall-item,
-.sppl-mobile-overlay .waterfall-video {
-    margin-bottom: 6px;
+@keyframes sppl-spin {
+    to { transform: rotate(360deg); }
 }

@@ -154,27 +154,30 @@
                 v-show="infiniteImages.length !== images.length" />
         </div>
         <div class="waterfall-wrap" v-if="setting.mode === 'waterfall'">
-            <div class="waterfall-wall" ref="waterfallWall" :style="{ columnCount: waterfallColumns }">
-                <View v-if="setting.showImage" :key="f" v-for="(f, $i) in infiniteImages"
-                    class="sppl-image sppl-waterfall-item" fit="none"
-                    :hide-on-click-modal="false"
-                    :preview-teleported="true"
-                    :src="f" @contextmenu="onContextClick(f, $event)"
-                    :initial-index="$i" :preview-src-list="images" loading="lazy" decoding="async">
-                    <template #error>
-                        <div class="image-slot" @click="() => sm(f)" @contextmenu="onContextClick(f, $event)">
-                            {{ _('loadFailed') }}
+            <div class="waterfall-wall" ref="waterfallWall" :style="{ height: waterfallLayout.height + 'px' }">
+                <template :key="item.key" v-for="item in waterfallLayout.items">
+                    <View v-if="item.type === 'image'" class="sppl-image sppl-waterfall-item"
+                        :style="waterfallItemStyle(item)" fit="cover"
+                        :hide-on-click-modal="false"
+                        :preview-teleported="true"
+                        :src="item.src" @contextmenu="onContextClick(item.src, $event)"
+                        :initial-index="item.index" :preview-src-list="images" loading="lazy" decoding="async">
+                        <template #error>
+                            <div class="image-slot" @click="() => sm(item.src)"
+                                @contextmenu="onContextClick(item.src, $event)">
+                                {{ _('loadFailed') }}
+                            </div>
+                        </template>
+                    </View>
+                    <div v-else class="waterfall-video" :style="waterfallItemStyle(item)"
+                        @contextmenu="onContextClick(item.src, $event)" v-on:click="() => onClickVideo(item.src)">
+                        <video :src="videoSrc(item.src)" preload="metadata" loop muted playsinline
+                            :ref="(el) => prepareVideoEl(el)"></video>
+                        <div class="play-icon">
+                            <svg><use xlink:href="#iconPlay"></use></svg>
                         </div>
-                    </template>
-                </View>
-                <div class="waterfall-video" v-if="setting.showVideo" :key="f" v-for="f in videoUrls"
-                    @contextmenu="onContextClick(f, $event)" v-on:click="() => onClickVideo(f)">
-                    <video :src="videoSrc(f)" preload="metadata" loop muted playsinline
-                        :ref="(el) => prepareVideoEl(el)"></video>
-                    <div class="play-icon">
-                        <svg><use xlink:href="#iconPlay"></use></svg>
                     </div>
-                </div>
+                </template>
             </div>
             <InfiniteLoading @infinite="onInfiniteLoad"
                 v-show="infiniteImages.length !== images.length" />
@@ -277,7 +280,7 @@ const pickOne = (key, values, labelOf, title) => {
 };
 
 // 添加新的设置项
-setting.value.modes = ['grid', 'manga', 'ratio'];
+setting.value.modes = ['grid', 'manga', 'ratio', 'waterfall'];
 setting.value.ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'];
 setting.value.ratioSizes = [50, 100, 150, 200, 250, 300];
 setting.value.ratio = setting.value.ratio || '3:4';
@@ -393,23 +396,125 @@ const compare = (a, b) => {
 
 const gridClass = computed(() => 'size_' + setting.value.size)
 
-// 瀑布流：每张图按自身宽高比自然排列（CSS 多列），列数随容器宽度和「尺寸」自适应
-const waterfallColumns = ref(2);
+// ---------- 瀑布流 ----------
+// 之前用 CSS 的 column-count，浏览器会「先填满第一列，再填第二列」，
+// 阅读顺序变成竖排，跟 expect 的横排完全相反。
+// 这里自己算位置：按图片顺序逐张放进当前最矮的一列（最短列优先），
+// 视觉上从左到右、从上到下，而且不会出现空洞。
 const waterfallWall = ref(null);
+const waterfallWidth = ref(0);
+const aspectMap = ref({});          // src -> w/h
+const probing = new Set();
+const probeQueue = [];
+let probeRunning = 0;
 let wallObserver = null;
 
-// 列数按**容器实际宽度**算：桌面端 tab 面板可能只占半个窗口，
-// 用 window.innerWidth 会把图片挤成很窄的条
-const updateWaterfallColumns = () => {
-    const el = waterfallWall.value;
-    const width = Math.max(240, (el && el.clientWidth) || (window.innerWidth - 24));
-    const target = Math.max(90, Number(setting.value.size) || 200);
+const WATERFALL_GAP = 6;
+const PROBE_CONCURRENCY = 4;
+
+const waterfallColumns = computed(() => {
+    const w = waterfallWidth.value || Math.max(240, window.innerWidth - 24);
+    const target = Math.max(90, Number(setting.value.size) || 200) + WATERFALL_GAP;
     const min = isMobile ? 2 : 1;
     const max = isMobile ? 6 : 8;
-    const cols = Math.round(width / target);
-    waterfallColumns.value = Math.min(max, Math.max(min, cols));
+    return Math.min(max, Math.max(min, Math.round(w / target)));
+});
+
+const waterfallItems = computed(() => {
+    const list = [];
+    if (setting.value.showImage) {
+        infiniteImages.value.forEach((src, i) => list.push({ type: 'image', src, index: i, key: 'i:' + src }));
+    }
+    if (setting.value.showVideo) {
+        videoUrls.value.forEach((src) => list.push({ type: 'video', src, key: 'v:' + src }));
+    }
+    return list;
+});
+
+const aspectOf = (item) => {
+    if (item.type === 'video') {
+        return 16 / 9;
+    }
+    const ratio = aspectMap.value[item.src];
+    return ratio > 0 ? ratio : 1;
 };
 
+const pumpProbe = () => {
+    while (probeRunning < PROBE_CONCURRENCY && probeQueue.length) {
+        const src = probeQueue.shift();
+        probeRunning++;
+        Promise.resolve()
+            .then(() => plugin.storage.getCacheOfPicture(src))
+            .then((url) => new Promise((resolve) => {
+                const img = new Image();
+                img.decoding = 'async';
+                img.onload = () => resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
+                img.onerror = () => resolve({ ok: false });
+                img.src = url;
+            }))
+            .catch(() => ({ ok: false }))
+            .then((res) => {
+                probeRunning--;
+                probing.delete(src);
+                if (res.ok && res.w > 0 && res.h > 0) {
+                    aspectMap.value = { ...aspectMap.value, [src]: res.w / res.h };
+                }
+                pumpProbe();
+            });
+    }
+};
+
+// 只为算列位置去量尺寸：走和网格一样的缩略图缓存（getCacheOfPicture），
+// 别拿原图去探测，否则一屏几十张大图会白拉几百 MB
+const probeAspect = (src) => {
+    if (!src || aspectMap.value[src] || probing.has(src)) {
+        return;
+    }
+    probing.add(src);
+    probeQueue.push(src);
+    pumpProbe();
+};
+
+const waterfallLayout = computed(() => {
+    const items = waterfallItems.value;
+    const cols = waterfallColumns.value;
+    const width = Math.max(120, waterfallWidth.value || Math.max(240, window.innerWidth - 24));
+    const colW = (width - WATERFALL_GAP * (cols - 1)) / cols;
+    const heights = new Array(cols).fill(0);
+    const placed = [];
+    for (const item of items) {
+        let target = 0;
+        for (let i = 1; i < cols; i++) {
+            if (heights[i] < heights[target] - 0.5) {
+                target = i;
+            }
+        }
+        const h = Math.max(24, Math.round(colW / aspectOf(item)));
+        placed.push({
+            ...item,
+            x: Math.round(target * (colW + WATERFALL_GAP)),
+            y: Math.round(heights[target]),
+            w: Math.round(colW),
+            h,
+        });
+        heights[target] += h + WATERFALL_GAP;
+        if (item.type === 'image') {
+            // 放到微任务里，别在 computed 求值过程中改响应式状态
+            queueMicrotask(() => probeAspect(item.src));
+        }
+    }
+    const height = Math.max(0, Math.round(Math.max(...heights, 0)) - WATERFALL_GAP);
+    return { items: placed, height };
+});
+
+const waterfallItemStyle = (item) => ({
+    left: item.x + 'px',
+    top: item.y + 'px',
+    width: item.w + 'px',
+    height: item.h + 'px',
+});
+
+// 只跟踪宽度：高度是我们自己设的，跟着高度回调会形成循环
 const observeWaterfallWall = () => {
     if (wallObserver) {
         wallObserver.disconnect();
@@ -419,9 +524,14 @@ const observeWaterfallWall = () => {
     if (!el) {
         return;
     }
-    updateWaterfallColumns();
+    waterfallWidth.value = Math.round(el.clientWidth) || waterfallWidth.value;
     if (typeof ResizeObserver === 'function') {
-        wallObserver = new ResizeObserver(() => updateWaterfallColumns());
+        wallObserver = new ResizeObserver((entries) => {
+            const w = Math.round(entries[0].contentRect.width);
+            if (w && Math.abs(w - waterfallWidth.value) > 0.5) {
+                waterfallWidth.value = w;
+            }
+        });
         wallObserver.observe(el);
     }
 };
@@ -914,7 +1024,7 @@ onMounted(() => {
     // 大图预览层里删图后，让当前页签重新拉一次列表
     offGalleryRefresh = onGalleryRefresh(() => getImagesAndVideos());
     observeWaterfallWall();
-    window.addEventListener('resize', updateWaterfallColumns);
+    window.addEventListener('resize', observeWaterfallWall);
     // 老配置的 modes 里没有瀑布流：这里用响应式数组补上，否则下拉框看不到
     if (Array.isArray(setting.value.modes) && !setting.value.modes.includes('waterfall')) {
         setting.value.modes.push('waterfall');
@@ -934,7 +1044,7 @@ onUnmounted(() => {
         offGalleryRefresh();
         offGalleryRefresh = null;
     }
-    window.removeEventListener('resize', updateWaterfallColumns);
+    window.removeEventListener('resize', observeWaterfallWall);
     if (wallObserver) {
         wallObserver.disconnect();
         wallObserver = null;

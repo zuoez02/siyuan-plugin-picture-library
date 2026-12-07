@@ -30,6 +30,10 @@ let scale = 1;
 let tx = 0;
 let ty = 0;
 
+let spinnerEl = null;
+let imgReady = false;
+let showToken = 0;
+
 let mode = null;          // null | swipe | dismiss | pan | pinch
 let startX = 0;
 let startY = 0;
@@ -54,7 +58,9 @@ const applyTransform = (animate) => {
     }
     imgEl.style.transition = animate ? 'transform .2s ease, opacity .2s ease' : 'none';
     imgEl.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
-    imgEl.style.opacity = '';
+    if (imgReady) {
+        imgEl.style.opacity = '';
+    }
 };
 
 const clampPan = (animate) => {
@@ -95,21 +101,42 @@ const show = (nextIndex, offset) => {
         return;
     }
     index = clamp(nextIndex, 0, urls.length - 1);
+    // 关键：切图时先把旧图藏掉、显示转圈。
+    // 之前是立即把 src 换掉再淡入，浏览器在解码完成前仍然绘制上一张的位图，
+    // 看起来就像「翻到下一张还是同一张图」。
+    imgReady = false;
+    const token = ++showToken;
+    if (spinnerEl) {
+        spinnerEl.style.display = '';
+    }
     imgEl.style.transition = 'none';
-    imgEl.style.opacity = '0.35';
+    imgEl.style.opacity = '0';
     imgEl.style.transform = `translate3d(${offset || 0}px, 0, 0) scale(1)`;
+
+    const reveal = () => {
+        if (token !== showToken) {
+            return;
+        }
+        imgReady = true;
+        if (spinnerEl) {
+            spinnerEl.style.display = 'none';
+        }
+        requestAnimationFrame(() => {
+            imgEl.style.transition = 'transform .18s ease, opacity .18s ease';
+            imgEl.style.opacity = '1';
+            imgEl.style.transform = 'translate3d(0, 0, 0) scale(1)';
+        });
+        scale = 1;
+        tx = 0;
+        ty = 0;
+    };
+
+    imgEl.onload = reveal;
+    imgEl.onerror = reveal;
     imgEl.src = urls[index];
     updateCounter();
     preload(index + 1);
     preload(index - 1);
-    requestAnimationFrame(() => {
-        imgEl.style.transition = 'transform .18s ease, opacity .18s ease';
-        imgEl.style.opacity = '1';
-        imgEl.style.transform = 'translate3d(0, 0, 0) scale(1)';
-    });
-    scale = 1;
-    tx = 0;
-    ty = 0;
 };
 
 export const closeMobileImageViewer = () => {
@@ -120,6 +147,8 @@ export const closeMobileImageViewer = () => {
     viewerEl = null;
     stageEl = null;
     imgEl = null;
+    spinnerEl = null;
+    imgReady = false;
     counterEl = null;
     urls = [];
     mode = null;
@@ -542,10 +571,11 @@ export const openMobileImageViewer = (list, startIndex, options = {}) => {
         <span class="sppl-mobile-viewer__btn" data-action="back"><svg><use xlink:href="#iconLeft"></use></svg></span>
         <span class="sppl-mobile-viewer__counter"></span>
     </div>
-    <div class="sppl-mobile-viewer__stage"><img class="sppl-mobile-viewer__img" alt=""></div>`;
+    <div class="sppl-mobile-viewer__stage"><div class="sppl-mobile-viewer__spinner"></div><img class="sppl-mobile-viewer__img" alt=""></div>`;
 
     stageEl = viewerEl.querySelector('.sppl-mobile-viewer__stage');
     imgEl = viewerEl.querySelector('.sppl-mobile-viewer__img');
+    spinnerEl = viewerEl.querySelector('.sppl-mobile-viewer__spinner');
     counterEl = viewerEl.querySelector('.sppl-mobile-viewer__counter');
 
     viewerEl.querySelector('[data-action="back"]').setAttribute('aria-label', '返回');
