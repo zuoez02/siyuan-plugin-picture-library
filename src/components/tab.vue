@@ -405,6 +405,7 @@ const waterfallWall = ref(null);
 const waterfallWidth = ref(0);
 const aspectMap = ref({});          // src -> w/h
 const probing = new Set();
+const probeFail = new Set();   // 探测失败过的不再重试
 const probeQueue = [];
 let probeRunning = 0;
 let wallObserver = null;
@@ -432,46 +433,85 @@ const waterfallItems = computed(() => {
 });
 
 const aspectOf = (item) => {
-    if (item.type === 'video') {
-        return 16 / 9;
-    }
     const ratio = aspectMap.value[item.src];
-    return ratio > 0 ? ratio : 1;
+    if (ratio > 0) {
+        return ratio;
+    }
+    return item.type === 'video' ? 16 / 9 : 1;
 };
 
 const pumpProbe = () => {
     while (probeRunning < PROBE_CONCURRENCY && probeQueue.length) {
-        const src = probeQueue.shift();
+        const job = probeQueue.shift();
         probeRunning++;
-        Promise.resolve()
-            .then(() => plugin.storage.getCacheOfPicture(src))
-            .then((url) => new Promise((resolve) => {
-                const img = new Image();
-                img.decoding = 'async';
-                img.onload = () => resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
-                img.onerror = () => resolve({ ok: false });
-                img.src = url;
-            }))
-            .catch(() => ({ ok: false }))
-            .then((res) => {
-                probeRunning--;
-                probing.delete(src);
-                if (res.ok && res.w > 0 && res.h > 0) {
-                    aspectMap.value = { ...aspectMap.value, [src]: res.w / res.h };
-                }
-                pumpProbe();
-            });
+        const done = (res) => {
+            probeRunning--;
+            probing.delete(job.src);
+            if (res.ok && res.w > 0 && res.h > 0) {
+                aspectMap.value = { ...aspectMap.value, [job.src]: res.w / res.h };
+            } else {
+                // 记下来别再试，否则每次重排都会把这一个重新入队
+                probeFail.add(job.src);
+            }
+            pumpProbe();
+        };
+        if (job.type === 'video') {
+            probeVideoMeta(job.src).then(done, () => done({ ok: false }));
+        } else {
+            Promise.resolve()
+                .then(() => plugin.storage.getCacheOfPicture(job.src))
+                .then((url) => new Promise((resolve) => {
+                    const img = new Image();
+                    img.decoding = 'async';
+                    img.onload = () => resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
+                    img.onerror = () => resolve({ ok: false });
+                    img.src = url;
+                }))
+                .then(done, () => done({ ok: false }));
+        }
     }
 };
 
-// 只为算列位置去量尺寸：走和网格一样的缩略图缓存（getCacheOfPicture），
+// 视频的真实显示比例只能问解码器：建一个游离的 <video> 读 metadata。
+// 手机竖拍是 720x1280（视频流本身就是竖的），一律按 16:9 排会把竖视频压成横向小条、
+// 预览图上下被裁；加载失败再退回 16:9。
+const VIDEO_PROBE_TIMEOUT = 10000;
+const probeVideoMeta = (src) => new Promise((resolve) => {
+    const v = document.createElement('video');
+    let settled = false;
+    const finish = (res) => {
+        if (settled) {
+            return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        v.onloadedmetadata = null;
+        v.onerror = null;
+        try {
+            v.removeAttribute('src');
+            v.load();
+        } catch (e) {
+            /* 释放解码器，失败无所谓 */
+        }
+        resolve(res);
+    };
+    const timer = setTimeout(() => finish({ ok: false }), VIDEO_PROBE_TIMEOUT);
+    v.preload = 'metadata';
+    v.muted = true;
+    v.playsInline = true;
+    v.onloadedmetadata = () => finish({ ok: true, w: v.videoWidth, h: v.videoHeight });
+    v.onerror = () => finish({ ok: false });
+    v.src = src + '#t=0.1';
+});
+
+// 只为算列位置去量尺寸：图片走和网格一样的缩略图缓存（getCacheOfPicture），
 // 别拿原图去探测，否则一屏几十张大图会白拉几百 MB
-const probeAspect = (src) => {
-    if (!src || aspectMap.value[src] || probing.has(src)) {
+const probeAspect = (src, type) => {
+    if (!src || aspectMap.value[src] || probing.has(src) || probeFail.has(src)) {
         return;
     }
     probing.add(src);
-    probeQueue.push(src);
+    probeQueue.push({ src, type });
     pumpProbe();
 };
 
@@ -498,10 +538,8 @@ const waterfallLayout = computed(() => {
             h,
         });
         heights[target] += h + WATERFALL_GAP;
-        if (item.type === 'image') {
-            // 放到微任务里，别在 computed 求值过程中改响应式状态
-            queueMicrotask(() => probeAspect(item.src));
-        }
+        // 放到微任务里，别在 computed 求值过程中改响应式状态
+        queueMicrotask(() => probeAspect(item.src, item.type));
     }
     const height = Math.max(0, Math.round(Math.max(...heights, 0)) - WATERFALL_GAP);
     return { items: placed, height };
@@ -1327,7 +1365,8 @@ html[data-theme-mode='light'] .tab-setting {
     vertical-align: top;
 }
 
-.video-preview .play-icon {
+.video-preview .play-icon,
+.waterfall-video .play-icon {
     position: absolute;
     right: 8px;
     bottom: 8px;
@@ -1338,7 +1377,8 @@ html[data-theme-mode='light'] .tab-setting {
     height: 12px;
 }
 
-.video-preview .play-icon svg {
+.video-preview .play-icon svg,
+.waterfall-video .play-icon svg {
     font-size: 12px;
     height: 12px;
     width: 12px;
